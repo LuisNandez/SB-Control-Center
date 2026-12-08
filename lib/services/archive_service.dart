@@ -10,6 +10,7 @@ import 'file_manager_service.dart';
 import 'special_mods_handler.dart';
 import 'config_mod_detector.dart';
 import 'logic_mod_stager.dart';
+import 'core_installer_service.dart';
 
 class ArchiveService {
   static String stripVersionFromFolderName(String name) {
@@ -218,6 +219,28 @@ class ArchiveService {
       final hasPaks = allModFiles.any((f) => ['.pak', '.ucas', '.utoc'].contains(p.extension(f.path).toLowerCase()));
       final hasJsons = allModFiles.any((f) => p.extension(f.path).toLowerCase() == '.json');
       final hasMovies = allModFiles.any((f) => ['.bk2', '.webm'].contains(p.extension(f.path).toLowerCase()));
+
+      // 0. CNS nuevo (nativo, sobre DNA): paquete con SB/DNA/Mods/DekCNS/DekCNS.dll.
+      //    Va primero: no trae UE4SS, pero así ninguna otra detección se lo queda.
+      final nativeCnsRoot =
+          await CoreInstallerService.findNativeCnsPackageRoot(archiveTempDir);
+      if (nativeCnsRoot != null) {
+        final info = <String, dynamic>{};
+        if (nexusId != null) info['nexusId'] = nexusId;
+        if (identity?.fileId != null) info['nexusFileId'] = identity!.fileId;
+        if (identity?.remoteFileName != null) {
+          info['nexusFileName'] = identity!.remoteFileName;
+        }
+        final v = nexusInfo?['version'];
+        if (v != null && v.isNotEmpty) {
+          info['installedVersion'] = v.replaceFirst(RegExp(r'^[vV]'), '');
+        }
+        return ArchiveProcessingResult(
+          preparedMods: [],
+          cnsUpdateDir: nativeCnsRoot,
+          cnsPackageInfo: info,
+        );
+      }
 
       // 1. Comprobar UE4SS (núcleo). Va ANTES que el resto de detecciones para
       //    que ni Splash ni Películas se queden con un archivo que no es suyo.

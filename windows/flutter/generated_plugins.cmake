@@ -7,6 +7,7 @@ list(APPEND FLUTTER_PLUGIN_LIST
   protocol_handler_windows
   screen_retriever
   url_launcher_windows
+  webview_flutter_windows
   window_manager
   windows_single_instance
 )

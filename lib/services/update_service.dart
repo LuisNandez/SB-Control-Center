@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import '../models/mod_info.dart';
 import '../utils/version_utils.dart';
 import 'nexus_auth.dart';
+import 'core_installer_service.dart';
 
 class UpdateCheckResult {
   final Map<String, dynamic>? cnsUpdateInfo;
@@ -245,7 +246,7 @@ class UpdateService {
         localVersion: cnsVersion ?? '0',
         hasLocalVersion: cnsVersion != null,
         displayName: "Custom Nanosuit System",
-        modDirectory: Directory(p.join(gameRootPath, 'SB', 'Binaries', 'Win64', 'ue4ss')),
+        modDirectory: Directory(CoreInstallerService.cnsInfoDir(gameRootPath)),
         skippedVersions: skippedVersions,
       ));
       paths.add('');

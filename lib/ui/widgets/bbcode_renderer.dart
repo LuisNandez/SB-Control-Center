@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../theme/description_colors.dart';
 import 'package:flutter/gestures.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'youtube_embed.dart';
 
 class BBCodeRenderer extends StatefulWidget {
   final String data;
@@ -98,7 +99,7 @@ class _BBCodeRendererState extends State<BBCodeRenderer> {
   List<Widget> _parseBBCode(BuildContext context, String text) {
     final List<Widget> widgets = [];
     final regex = RegExp(
-      r'(\[center\][\s\S]*?\[/center\]|\[left\][\s\S]*?\[/left\]|\[list(?:=1)?\][\s\S]*?\[/list\]|\[img\][\s\S]*?\[/img\])',
+      r'(\[center\][\s\S]*?\[/center\]|\[left\][\s\S]*?\[/left\]|\[list(?:=1)?\][\s\S]*?\[/list\]|\[img\][\s\S]*?\[/img\]|\[youtube\][\s\S]*?\[/youtube\])',
       caseSensitive: false,
     );
 
@@ -136,6 +137,9 @@ class _BBCodeRendererState extends State<BBCodeRenderer> {
           final int startIndex = matchText.indexOf(']') + 1;
           final content = matchText.substring(startIndex, matchText.length - 7);
           widgets.add(_buildList(context, content, isOrdered: isOrdered));
+        } else if (lowerCaseMatch.startsWith('[youtube]')) {
+          final id = parseYoutubeId(matchText.substring(9, matchText.length - 10));
+          if (id != null) widgets.add(YoutubeEmbed(videoId: id));
         } else if (lowerCaseMatch.startsWith('[img]')) {
           final url = matchText.substring(5, matchText.length - 6).trim();
           widgets.add(

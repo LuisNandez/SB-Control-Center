@@ -33,6 +33,7 @@ import 'utils/version_utils.dart';
 import 'services/nexus_api_service.dart';
 import 'services/nexus_auth.dart';
 import 'l10n/nexus_oauth_strings.dart';
+import 'l10n/cns_native_strings.dart';
 import 'services/endorse_info_store.dart';
 import 'services/file_manager_service.dart';
 import 'services/cover_service.dart';
@@ -522,6 +523,9 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
   bool _isUe4ssInstalled = false;
   bool _isCnsCoreInstalled = false;
 
+  /// ¿Hay un método de desinstalación que corresponda al CNS instalado?
+  bool _canUninstallCns = true;
+
   bool _developerModeEnabled = false;
   Timer? _hoverTimer;
   OverlayEntry? _previewOverlay;
@@ -756,6 +760,19 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
       }
     }
 
+    // CNS nuevo (nativo, sobre DNA): adopta una instalación hecha a mano o
+    // sustituye el manifiesto del CNS antiguo si ya se actualizó por fuera.
+    final nativeAdopted = await CoreInstallerService.reconcileNativeCnsManifest(
+      _gameRootPath!,
+    );
+    if (nativeAdopted && mounted) {
+      NotificationService.instance.show(
+        context: context,
+        type: NotificationType.info,
+        title: l10n.cnsInstallationDetected,
+      );
+    }
+
     if (!await cnsManifest.exists()) {
       final cnsTriggerDir = Directory(
         p.join(win64Dir.path, 'ue4ss', 'Mods', 'DekCNS'),
@@ -776,9 +793,13 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
         }
       }
     }
+    final canUninstallCns = await CoreInstallerService.canUninstallCns(
+      _gameRootPath!,
+    );
     setState(() {
       _isUe4ssInstalled = ue4ssManifest.existsSync();
       _isCnsCoreInstalled = cnsManifest.existsSync();
+      _canUninstallCns = canUninstallCns;
     });
   }
 
@@ -965,7 +986,14 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
     final l10n = AppLocalizations.of(context)!;
     final componentName = isUe4ss ? "UE4SS" : "CNS";
 
-    if (isUe4ss && _isCnsCoreInstalled) {
+    // Sin un método de desinstalación que corresponda a este CNS no se toca nada.
+    if (!isUe4ss && !_canUninstallCns) return false;
+
+    if (isUe4ss &&
+        _isCnsCoreInstalled &&
+        !(_gameRootPath != null &&
+            CoreInstallerService.isNativeCnsInstalled(_gameRootPath!))) {
+      // (El CNS nuevo ya no depende de UE4SS: solo el antiguo bloquea esto.)
       await SettingsDialogs.info(
         context: context,
         title: l10n.uninstallDependencyTitle,
@@ -995,15 +1023,29 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
         throw Exception(l10n.errorGamePathNotFoundException);
 
       // Llama al nuevo servicio para hacer el trabajo sucio
-      await CoreInstallerService.uninstallCoreComponent(
+      final uninstall = await CoreInstallerService.uninstallCoreComponent(
         isUe4ss: isUe4ss,
         gameRootPath: _gameRootPath!,
       );
+
+      // Resumen de lo que hizo el desinstalador del CNS (según su recibo).
+      String? uninstallNotes;
+      if (uninstall != null) {
+        final s = CnsNativeStrings.of(context);
+        uninstallNotes = [
+          s.uninstallRemoved.replaceAll('{count}', '${uninstall.removed}'),
+          if (uninstall.restored > 0)
+            s.uninstallRestored.replaceAll('{count}', '${uninstall.restored}'),
+          if (uninstall.keptSharedFramework) s.uninstallKeptShared,
+          if (uninstall.userDataKept) s.uninstallUserData,
+        ].join('\n');
+      }
 
       NotificationService.instance.show(
         context: context,
         type: NotificationType.success,
         title: l10n.snackBarUninstalled(componentName),
+        description: uninstallNotes,
       );
 
       return true;
@@ -1014,6 +1056,8 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
         title: l10n.errorUninstalling(componentName),
         description: e is InstallManifestNotFoundException
             ? l10n.errorManifestNotFound
+            : e is CnsUninstallMethodMismatchException
+            ? CnsNativeStrings.of(context).uninstallUnavailable
             : e.toString(),
       );
       return false;
@@ -1229,7 +1273,10 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
       _personalApiKey = apiKey;
       _apiKey = NexusAuth.credential(apiKey);
     });
-    SelfEndorseService.instance.configure(apiKey: _apiKey, version: _appVersion);
+    SelfEndorseService.instance.configure(
+      apiKey: _apiKey,
+      version: _appVersion,
+    );
   }
 
   /// La sesión OAuth cambió (inicio/cierre de sesión desde Ajustes, o la sesión
@@ -1240,7 +1287,10 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
     setState(() {
       _apiKey = NexusAuth.credential(_personalApiKey);
     });
-    SelfEndorseService.instance.configure(apiKey: _apiKey, version: _appVersion);
+    SelfEndorseService.instance.configure(
+      apiKey: _apiKey,
+      version: _appVersion,
+    );
 
     if (_apiKey != null && _apiKey!.isNotEmpty) {
       _refreshPremiumStatusSilently(_apiKey!);
@@ -1581,13 +1631,10 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
     String? newVersion;
 
     try {
+      // CNS nuevo: SB/DNA/Mods/DekCNS · CNS antiguo: SB/Binaries/Win64/ue4ss
       final infoFile = File(
         p.join(
-          _gameRootPath!,
-          'SB',
-          'Binaries',
-          'Win64',
-          'ue4ss',
+          CoreInstallerService.cnsInfoDir(_gameRootPath!),
           'nexus_info.json',
         ),
       );
@@ -1599,10 +1646,32 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
           _cnsVersion = data['installedVersion'];
         });
         newVersion = data['installedVersion'];
+        if (newVersion == null &&
+            CoreInstallerService.isNativeCnsInstalled(_gameRootPath!)) {
+          newVersion = await CoreInstallerService.getInstalledNativeCnsVersion(
+            _gameRootPath!,
+          );
+          if (newVersion != null) setState(() => _cnsVersion = newVersion);
+        }
         return newVersion;
       }
     } catch (e) {
       print('Error reading CNS nexus_info.json: $e');
+    }
+
+    // CNS nuevo instalado a mano (sin nexus_info.json): versión de la DLL.
+    try {
+      if (CoreInstallerService.isNativeCnsInstalled(_gameRootPath!)) {
+        final v = await CoreInstallerService.getInstalledNativeCnsVersion(
+          _gameRootPath!,
+        );
+        if (v != null) {
+          setState(() => _cnsVersion = v);
+          return v;
+        }
+      }
+    } catch (e) {
+      print('Error reading native CNS version: $e');
     }
 
     try {
@@ -2557,7 +2626,10 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
       // Paquetes del núcleo (UE4SS / actualización de CNS): se instalan solos.
       if (result.cnsUpdateDir != null || _preparedUE4SS != null) {
         Future<bool> runCore() => result.cnsUpdateDir != null
-            ? _promptAndUpdateCNS(result.cnsUpdateDir!)
+            ? _promptAndUpdateCNS(
+                result.cnsUpdateDir!,
+                packageInfo: result.cnsPackageInfo,
+              )
             : _promptAndInstallUE4SS(_preparedUE4SS!.sourceDir);
 
         if (_preparedMods.isEmpty) {
@@ -2805,7 +2877,192 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
     });
   }
 
-  Future<bool> _promptAndUpdateCNS(Directory sourceSBDir) async {
+  /// Punto de entrada para un paquete del núcleo CNS: decide si es el CNS nuevo
+  /// (nativo, sobre DNA) o el antiguo (UE4SS) y lanza el flujo que corresponde.
+  Future<bool> _promptAndUpdateCNS(
+    Directory sourceSBDir, {
+    Map<String, dynamic>? packageInfo,
+  }) async {
+    final isNative = await CoreInstallerService.isNativeCnsPackage(sourceSBDir);
+    if (isNative) return _promptAndInstallNativeCNS(sourceSBDir, packageInfo);
+
+    if (_gameRootPath != null &&
+        CoreInstallerService.isNativeCnsInstalled(_gameRootPath!)) {
+      // Un paquete antiguo encima del nuevo lo rompería.
+      final s = CnsNativeStrings.of(context);
+      await SettingsDialogs.info(
+        context: context,
+        title: s.legacyPackageTitle,
+        message: s.legacyPackageMessage,
+        okLabel: AppLocalizations.of(context)!.dialogActionUnderstood,
+      );
+      return false;
+    }
+    return _promptAndUpdateLegacyCNS(sourceSBDir);
+  }
+
+  /// Instala / actualiza / migra al CNS nuevo (nativo, sin UE4SS).
+  Future<bool> _promptAndInstallNativeCNS(
+    Directory sourceSBDir,
+    Map<String, dynamic>? packageInfo,
+  ) async {
+    final l10n = AppLocalizations.of(context)!;
+    final s = CnsNativeStrings.of(context);
+
+    if (_gameRootPath == null) {
+      setState(() {
+        _statusMessage = l10n.errorGamePathUndefined;
+        _statusColor = Colors.redAccent;
+      });
+      return false;
+    }
+    final root = _gameRootPath!;
+
+    // version.dll y DekCNS.dll están bloqueados mientras el juego corre.
+    if (await _isGameProcessRunning()) {
+      await SettingsDialogs.info(
+        context: context,
+        title: s.gameRunningTitle,
+        message: s.gameRunningMessage,
+        okLabel: l10n.dialogActionUnderstood,
+      );
+      return false;
+    }
+
+    // Versión: la que dio Nexus al reconocer el archivo; si no, la del paquete.
+    String? newVersion = packageInfo?['installedVersion'] as String?;
+    newVersion ??= await CoreInstallerService.getVersionFromNativeCnsPackage(
+      sourceSBDir,
+    );
+
+    final nativeInstalled = CoreInstallerService.isNativeCnsInstalled(root);
+    final legacyInstalled = CoreInstallerService.isLegacyCnsInstalled(root);
+
+    if (nativeInstalled) {
+      // YA HAY CNS NUEVO: actualizar, reinstalar o revertir.
+      final oldVersion = _cnsVersion ?? 'N/A';
+      final comparison = (newVersion != null && _cnsVersion != null)
+          ? VersionUtils.compareVersions(newVersion, _cnsVersion!)
+          : 1;
+      final shownNew = newVersion ?? '?';
+
+      String title, content, actionText;
+      if (comparison > 0) {
+        title = l10n.dialogTitleCNSUpdate;
+        content = l10n.dialogContentCNSUpdate(oldVersion, shownNew);
+        actionText = l10n.dialogActionUpdate;
+      } else if (comparison < 0) {
+        title = l10n.dialogTitleCNSDowngrade;
+        content = l10n.dialogContentCNSDowngrade(oldVersion, shownNew);
+        actionText = l10n.dialogActionDowngrade;
+      } else {
+        title = l10n.dialogTitleCNSReinstall;
+        content = l10n.dialogContentCNSReinstallVersion(shownNew);
+        actionText = l10n.dialogActionReinstall;
+      }
+      final confirm = await SettingsDialogs.confirm(
+        context: context,
+        title: title,
+        message: content,
+        confirmLabel: actionText,
+        destructive: comparison < 0,
+      );
+      if (confirm != true) return false;
+    } else if (legacyInstalled) {
+      // MIGRACIÓN desde el CNS antiguo (UE4SS).
+      final removesUe4ss = !await CoreInstallerService.ue4ssHasOtherUsers(root);
+      final message = [
+        s.migrateBody.replaceAll('{version}', newVersion ?? '3.x'),
+        s.migrateKeeps,
+        removesUe4ss ? s.migrateUe4ssRemoved : s.migrateUe4ssKept,
+        s.migrateBackup,
+      ].join('\n\n');
+      final confirm = await SettingsDialogs.confirm(
+        context: context,
+        title: s.migrateTitle,
+        message: message,
+        confirmLabel: s.migrateAction,
+      );
+      if (confirm != true) {
+        setState(() => _statusMessage = l10n.statusUpdateSystemCancelled);
+        return false;
+      }
+    } else {
+      // INSTALACIÓN NUEVA (no necesita UE4SS).
+      final confirm = await SettingsDialogs.confirm(
+        context: context,
+        title: l10n.dialogTitleCNSInstall,
+        message: l10n.dialogContentCNSInstall,
+        confirmLabel: l10n.dialogActionInstall,
+      );
+      if (confirm != true) {
+        setState(() => _statusMessage = l10n.statusUpdateSystemCancelled);
+        return false;
+      }
+    }
+
+    setState(() {
+      _isLoading = true;
+      _statusMessage = l10n.statusUpdatingCNS;
+    });
+
+    try {
+      final report = await CoreInstallerService.installNativeCns(
+        sourceSBDir: sourceSBDir,
+        gameRootPath: root,
+        version: newVersion,
+        nexusInfo: packageInfo,
+      );
+
+      final notes = <String>[];
+      if (report.migratedFromLegacy) {
+        notes.add(report.ue4ssRemoved ? s.ue4ssRemovedNote : s.ue4ssKeptNote);
+      }
+      if (report.looseDefaultsMoved > 0) {
+        notes.add(
+          s.looseDefaultsNote.replaceAll(
+            '{count}',
+            '${report.looseDefaultsMoved}',
+          ),
+        );
+      }
+      if (report.backupPath != null) {
+        notes.add(s.backupNote.replaceAll('{path}', report.backupPath!));
+      }
+      if (newVersion == null) notes.add(s.unknownVersionNote);
+      notes.add(s.installedTip);
+
+      NotificationService.instance.show(
+        context: context,
+        type: NotificationType.success,
+        title: report.migratedFromLegacy
+            ? s.migratedTitle
+            : l10n.snackBarCNSUpdated,
+        description: notes.join('\n'),
+      );
+      setState(() {
+        _statusMessage = l10n.statusUpdateComplete;
+        _isCnsCoreInstalled = true;
+        _clearSelection();
+      });
+
+      await _checkCoreInstallations();
+      await _readCNSData();
+      return true;
+    } catch (e) {
+      setState(() {
+        _statusMessage = e is FileSystemException
+            ? s.filesLockedMessage
+            : l10n.statusError(e.toString());
+        _statusColor = Colors.redAccent;
+      });
+      return false;
+    } finally {
+      setState(() => _isLoading = false);
+    }
+  }
+
+  Future<bool> _promptAndUpdateLegacyCNS(Directory sourceSBDir) async {
     final l10n = AppLocalizations.of(context)!;
 
     if (!_isUe4ssInstalled) {
@@ -5928,6 +6185,11 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
           isCnsCoreInstalled: _isCnsCoreInstalled,
           onUninstallUE4SS: () => _uninstallCoreComponent(isUe4ss: true),
           onUninstallCNS: () => _uninstallCoreComponent(isUe4ss: false),
+          cnsVersion: _cnsVersion,
+          cnsUpdateInfo: _cnsUpdateInfo,
+          canUninstallCns: _canUninstallCns,
+          onCheckCnsUpdate: _checkCnsUpdateOnly,
+          onOpenCnsUpdate: _openCnsUpdate,
           // Resto de callbacks
           onSelectGamePath: _selectGamePathManually,
           onShowApiKeyDialog: _showApiKeyDialog,
@@ -6565,6 +6827,59 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
     }
   }
 
+  /// Página de Nexus del CNS: la guardada al instalarlo o, si no hay, la oficial.
+  String? get _effectiveCnsNexusId =>
+      _cnsNexusId ??
+      (_isCnsCoreInstalled ? CoreInstallerService.cnsNexusId : null);
+
+  /// Busca SOLO la actualización del CNS (botón de Ajustes › Componentes
+  /// principales). Actualiza el aviso de la barra superior si hay versión nueva.
+  Future<CnsUpdateCheck> _checkCnsUpdateOnly() async {
+    final root = _gameRootPath;
+    final nexusId = _effectiveCnsNexusId;
+    if (root == null || nexusId == null) {
+      return const CnsUpdateCheck(CnsUpdateStatus.error);
+    }
+    if (_apiKey == null || _apiKey!.isEmpty) {
+      return const CnsUpdateCheck(CnsUpdateStatus.noApiKey);
+    }
+    try {
+      await _readCNSData(); // versión instalada al día
+      final result = await UpdateService.checkSingleModUpdate(
+        apiKey: _apiKey!,
+        nexusId: nexusId,
+        localVersion: _cnsVersion ?? '0',
+        hasLocalVersion: _cnsVersion != null,
+        displayName: 'Custom Nanosuit System',
+        modDirectory: Directory(CoreInstallerService.cnsInfoDir(root)),
+        skippedVersions: const {}, // comprobación manual: no se omite nada
+      );
+      if (mounted) setState(() => _cnsUpdateInfo = result);
+      return CnsUpdateCheck(
+        result != null
+            ? CnsUpdateStatus.updateAvailable
+            : CnsUpdateStatus.upToDate,
+        info: result,
+        version: _cnsVersion,
+      );
+    } catch (e) {
+      print('Error checking CNS update: $e');
+      return CnsUpdateCheck(CnsUpdateStatus.error, version: _cnsVersion);
+    }
+  }
+
+  /// Abre las opciones de descarga de la actualización del CNS.
+  Future<void> _openCnsUpdate(Map<String, dynamic> info) async {
+    final nexusId = _effectiveCnsNexusId;
+    if (nexusId == null) return;
+    await _showUpdateOptionsDialog(
+      newVersion: info['version'].toString(),
+      nexusId: nexusId,
+      fileId: info['fileId'] as int,
+      uniqueIdentifier: 'CNS_${info['version']}',
+    );
+  }
+
   Future<void> _checkForUpdates() async {
     final l10n = AppLocalizations.of(context)!;
 
@@ -6589,7 +6904,7 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
 
     final result = await UpdateService.checkForAllUpdates(
       apiKey: _apiKey!,
-      cnsNexusId: _cnsNexusId,
+      cnsNexusId: _effectiveCnsNexusId,
       cnsVersion: _cnsVersion,
       gameRootPath: _gameRootPath,
       allMods: _allMods,
@@ -6843,7 +7158,7 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
                   _modUpdates.remove(mod.directory.path);
                 } else {
                   _skippedVersions[nexusId] = newVersion;
-                  if (nexusId == _cnsNexusId) {
+                  if (nexusId == _effectiveCnsNexusId) {
                     _cnsUpdateInfo = null;
                   } else {
                     final stale = _modUpdates.keys.where((key) {
@@ -7336,10 +7651,10 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
                   ),
                   tooltip: l10n.updateAvailable(_cnsUpdateInfo!['version']),
                   onPressed: () {
-                    if (_cnsNexusId != null) {
+                    if (_effectiveCnsNexusId != null) {
                       _showUpdateOptionsDialog(
                         newVersion: _cnsUpdateInfo!['version'],
-                        nexusId: _cnsNexusId!,
+                        nexusId: _effectiveCnsNexusId!,
                         fileId: _cnsUpdateInfo!['fileId'],
                         uniqueIdentifier: cnsUpdateIdentifier,
                       );
@@ -7775,6 +8090,8 @@ class _ModInstallerHomePageState extends State<ModInstallerHomePage>
       isIgnored: isIgnored,
       isHighlighted: isHighlighted,
       isLoading: _isLoading,
+      thumbnailService: _thumbnailService,
+      onTapDetails: () => _showDetailsPage(modInfo),
       onRepairedInfoTap: _showRepairedModInfoDialog,
       onDeleteTap: () => _deleteModPermanently(modInfo),
       onUpdateAvailableTap: () {
@@ -10093,4 +10410,4 @@ class NexusHttpOverrides extends HttpOverrides {
         return false; // Rechazar para cualquier otro dominio por seguridad
       };
   }
-}
+}

@@ -80,6 +80,21 @@ class PreparedMod {
   String? get nexusModName => identity?.modName;
 }
 
+/// Resultado de buscar actualizaciones del CNS desde Ajustes.
+enum CnsUpdateStatus { updateAvailable, upToDate, noApiKey, error }
+
+class CnsUpdateCheck {
+  const CnsUpdateCheck(this.status, {this.info, this.version});
+
+  final CnsUpdateStatus status;
+
+  /// {'version': ..., 'fileId': ...} cuando hay actualización.
+  final Map<String, dynamic>? info;
+
+  /// Versión instalada en el momento de la comprobación.
+  final String? version;
+}
+
 class PreparedUE4SS {
   final Directory sourceDir;
   PreparedUE4SS({required this.sourceDir});
@@ -90,9 +105,14 @@ class ArchiveProcessingResult {
   final PreparedUE4SS? preparedUE4SS;
   final Directory? cnsUpdateDir;
 
+  /// Datos de Nexus del paquete del CNS (nexusId, nexusFileId, version...), si
+  /// se pudo reconocer el archivo. Solo se rellena junto con [cnsUpdateDir].
+  final Map<String, dynamic>? cnsPackageInfo;
+
   ArchiveProcessingResult({
     required this.preparedMods,
     this.preparedUE4SS,
     this.cnsUpdateDir,
+    this.cnsPackageInfo,
   });
 }

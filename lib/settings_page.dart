@@ -4,6 +4,8 @@
 import 'package:flutter/material.dart';
 import 'l10n/app_localizations.dart';
 import 'l10n/nexus_oauth_strings.dart';
+import 'l10n/cns_native_strings.dart';
+import 'models/installation_models.dart';
 import 'notification_service.dart';
 import 'services/nexus_auth.dart';
 import 'package:hugeicons/hugeicons.dart';
@@ -70,6 +72,18 @@ class SettingsPage extends StatefulWidget {
   final VoidCallback onRunConflictPatcher;
   final VoidCallback onRevertConflictPatches;
 
+  /// Versión del CNS instalado y actualización ya detectada (si la hay).
+  final String? cnsVersion;
+  final Map<String, dynamic>? cnsUpdateInfo;
+
+  /// false si el CNS instalado no tiene un método de desinstalación que le
+  /// corresponda: entonces no se muestra el botón Desinstalar.
+  final bool canUninstallCns;
+
+  /// Busca solo la actualización del CNS / abre su descarga.
+  final Future<CnsUpdateCheck> Function()? onCheckCnsUpdate;
+  final Future<void> Function(Map<String, dynamic> info)? onOpenCnsUpdate;
+
   /// Si es true, la página abre directamente "Conectividad y actualizaciones" y
   /// muestra el diálogo de la API key (lo usa el aviso inicial de la app).
   final bool startOnApiKey;
@@ -110,6 +124,11 @@ class SettingsPage extends StatefulWidget {
     required this.onRunConflictPatcher,
     required this.onRevertConflictPatches,
     this.startOnApiKey = false,
+    this.cnsVersion,
+    this.cnsUpdateInfo,
+    this.canUninstallCns = true,
+    this.onCheckCnsUpdate,
+    this.onOpenCnsUpdate,
   });
 
   @override
@@ -135,6 +154,11 @@ class _SettingsPageState extends State<SettingsPage> {
   String? _skippedAppVersion;
   bool _signingIn = false;
 
+  String? _cnsVersion;
+  Map<String, dynamic>? _cnsUpdate;
+  bool _checkingCnsUpdate = false;
+  CnsUpdateStatus? _cnsCheckStatus;
+
   @override
   void initState() {
     super.initState();
@@ -143,6 +167,8 @@ class _SettingsPageState extends State<SettingsPage> {
     apiKey = widget.initialApiKey;
     isUe4ssInstalled = widget.isUe4ssInstalled;
     isCnsCoreInstalled = widget.isCnsCoreInstalled;
+    _cnsVersion = widget.cnsVersion;
+    _cnsUpdate = widget.cnsUpdateInfo;
     _showModTypeTags = widget.initialShowModTypeTags;
     _autoAssignOutfits = widget.initialAutoAssignOutfits;
     _themeId = widget.initialThemeId;
@@ -761,27 +787,106 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             title: l10n.cnsCoreSystem,
             subtitle: isCnsCoreInstalled
-                ? l10n.installedStatus
+                ? (_cnsVersion != null
+                    ? '${l10n.installedStatus} · ${CnsNativeStrings.of(context).versionLabel.replaceAll('{version}', _cnsVersion!.replaceFirst(RegExp(r'^[vV]'), ''))}'
+                    : l10n.installedStatus)
                 : l10n.notInstalledStatus,
             subtitleColor: isCnsCoreInstalled
                 ? IosColors.green
                 : IosColors.secondaryLabel,
-            trailing: isCnsCoreInstalled
+            trailing: isCnsCoreInstalled && widget.canUninstallCns
                 ? IosTextButton(
                     label: l10n.uninstallButton,
                     color: IosColors.red,
                     onPressed: () async {
                       final success = await widget.onUninstallCNS();
                       if (success && mounted) {
-                        setState(() => isCnsCoreInstalled = false);
+                        setState(() {
+                          isCnsCoreInstalled = false;
+                          _cnsUpdate = null;
+                          _cnsCheckStatus = null;
+                        });
                       }
                     },
                   )
                 : null,
           ),
+          if (isCnsCoreInstalled && !widget.canUninstallCns)
+            IosSettingsTile(
+              leading: IosIconBadge(
+                color: IosColors.orange,
+                child: const Icon(Icons.info_outline, color: Colors.white, size: 16),
+              ),
+              title: CnsNativeStrings.of(context).uninstallUnavailable,
+            ),
+          if (isCnsCoreInstalled && widget.onCheckCnsUpdate != null)
+            _cnsUpdateTile(l10n),
         ],
       ),
     ];
+  }
+
+  String _cnsUpdateSubtitle(AppLocalizations l10n, CnsNativeStrings s) {
+    if (_checkingCnsUpdate) return s.checking;
+    if (_cnsUpdate != null) {
+      return '${l10n.updateAvailable(_cnsUpdate!['version'].toString().replaceFirst(RegExp(r'^[vV]'), ''))} · ${s.tapToDownload}';
+    }
+    switch (_cnsCheckStatus) {
+      case CnsUpdateStatus.upToDate:
+        return s.upToDate;
+      case CnsUpdateStatus.noApiKey:
+        return s.needsApiKey;
+      case CnsUpdateStatus.error:
+        return s.checkFailed;
+      default:
+        return s.checkUpdateTitle;
+    }
+  }
+
+  Future<void> _onCnsUpdateTap() async {
+    final info = _cnsUpdate;
+    if (info != null && widget.onOpenCnsUpdate != null) {
+      await widget.onOpenCnsUpdate!(info);
+      return;
+    }
+    setState(() => _checkingCnsUpdate = true);
+    try {
+      final r = await widget.onCheckCnsUpdate!();
+      if (!mounted) return;
+      setState(() {
+        _cnsCheckStatus = r.status;
+        _cnsUpdate =
+            r.status == CnsUpdateStatus.updateAvailable ? r.info : null;
+        if (r.version != null) _cnsVersion = r.version;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _cnsCheckStatus = CnsUpdateStatus.error);
+    } finally {
+      if (mounted) setState(() => _checkingCnsUpdate = false);
+    }
+  }
+
+  Widget _cnsUpdateTile(AppLocalizations l10n) {
+    final s = CnsNativeStrings.of(context);
+    final hasUpdate = _cnsUpdate != null;
+    return IosSettingsTile(
+      leading: IosIconBadge(
+        color: hasUpdate ? IosColors.yellow : IosColors.blue,
+        child: _badgeIcon(HugeIcons.strokeRoundedArchiveArrowDown),
+      ),
+      title: s.checkUpdateTitle,
+      subtitle: _cnsUpdateSubtitle(l10n, s),
+      subtitleColor: hasUpdate ? IosColors.yellow : IosColors.secondaryLabel,
+      trailing: _checkingCnsUpdate
+          ? const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : null,
+      showChevron: !_checkingCnsUpdate,
+      onTap: _checkingCnsUpdate ? null : _onCnsUpdateTap,
+    );
   }
 
   // ------------------------------------------------------------ Conectividad
@@ -1046,4 +1151,4 @@ class _SidebarItemState extends State<_SidebarItem> {
       ),
     );
   }
-}
+}
